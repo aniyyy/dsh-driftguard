@@ -170,18 +170,18 @@ export async function apply(ctx, config) {
   })
 
   // M6 — task-scoped delivery guard on turn-stopping. Only fires when the
-  // CURRENT task has an unmet obligation created by an explicit user request;
-  // negations, discussion and hypotheticals never create obligations (taskmodel).
-  // Serial event (no next); must not block stop.
+  // CURRENT task has an obligation that was DIRECTLY OBSERVED to fail in THIS
+  // session (status FAILED). PENDING/IN_PROGRESS stay silent: this projection
+  // is per-session and cannot see a commit made in another session or on the
+  // command line, so absence of in-session evidence is NOT evidence of an
+  // unmet delivery. Serial event (no next); must not block stop.
   ctx.on('agent/turn-stopping', async ({ agent, turn }) => {
     if (!cfg.enableDeliveryGuard || !agent) return
     const state = stateFor(agent)
     if (!state) return
     const task = (state.tasks ?? []).find((t) => t.id === state.currentTaskId)
-    const unmet = (task?.obligations ?? []).some(
-      (o) => o.status === 'PENDING' || o.status === 'IN_PROGRESS',
-    )
-    if (!unmet) return
+    const failed = (task?.obligations ?? []).some((o) => o.status === 'FAILED')
+    if (!failed) return
     const checklist = deliveryChecklist(state)
     if (checklist && deliveryNudged.get(agent.session) !== turn) {
       deliveryNudged.set(agent.session, turn)

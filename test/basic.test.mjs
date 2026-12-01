@@ -15,6 +15,7 @@ import {
   parseDeliveryRequest, createTask, addObligations, applyEvidence,
   evidenceForCommand, deliveryGaps, deliveryChecklist, taskDrift,
   applyDecisionLine, classifyOperation, scopeSignalsForOperation, scopeWarning,
+  markDeliveryFailure,
 } from '../lib/taskmodel.js'
 import {
   makeProjectionDefinition, guidanceText, stateSchema, KEY,
@@ -81,16 +82,19 @@ test('M6: negation / discussion / hypothetical create NO obligation', () => {
   assert.deepEqual(parseDeliveryRequest('explain how to deploy'), [])
 })
 
-test('M6: obligation completes on matching evidence, gaps clear', () => {
+test('M6: obligation completes on matching evidence (and PENDING stays silent)', () => {
   let { tasks, currentTaskId } = createTask([], 1, 0, 'push it')
   tasks = addObligations(tasks, currentTaskId, ['git_commit', 'git_push'])
   let state = { tasks, currentTaskId }
-  assert.deepEqual(deliveryGaps(state).sort(), ['git_commit', 'git_push'])
+  // New semantics: a PENDING obligation is NOT an unmet delivery. Silence
+  // (no in-session evidence either way) must never produce a gap.
+  assert.deepEqual(deliveryGaps(state), [])
   tasks = applyEvidence(tasks, currentTaskId, evidenceForCommand('git commit -m x', 'b3ff408 done', true))
   tasks = applyEvidence(tasks, currentTaskId, evidenceForCommand('git push origin main', '* main -> main', true))
   state = { tasks, currentTaskId }
+  assert.ok(tasks[0].obligations.every((o) => o.status === 'COMPLETED'), 'evidence completes both obligations')
   assert.deepEqual(deliveryGaps(state), [])
-  assert.ok(!deliveryChecklist(state).includes('Unmet: git'))
+  assert.equal(deliveryChecklist(state), '')
 })
 
 test('M6: task isolation — obligation in other task does not leak', () => {
@@ -99,6 +103,49 @@ test('M6: task isolation — obligation in other task does not leak', () => {
   const next = createTask(tasks, 2, 1, 'task two')
   const state = { tasks: next.tasks, currentTaskId: next.currentTaskId }
   assert.deepEqual(deliveryGaps(state), [], 'no obligation in current task')
+})
+
+// ---------- M6: silence must NOT be judged as an unmet delivery ---------------
+test('M6: PENDING obligation alone produces NO gap / checklist / guidance', () => {
+  // This is the exact false-positive scenario: "提交" requested in a session
+  // where the commit actually happened elsewhere. No in-session evidence of
+  // success OR failure => the obligation stays PENDING and must stay SILENT.
+  let { tasks, currentTaskId } = createTask([], 1, 0, 'please commit')
+  tasks = addObligations(tasks, currentTaskId, ['git_commit'])
+  const state = { tasks, currentTaskId }
+  assert.equal(tasks[0].obligations[0].status, 'PENDING')
+  assert.deepEqual(deliveryGaps(state), [], 'PENDING is not an unmet delivery')
+  assert.equal(deliveryChecklist(state), '', 'no checklist from silence')
+  const g = guidanceText(CFG, state)
+  assert.ok(!g.includes('not yet evidenced'), 'no "not yet evidenced" nag from silence')
+  assert.ok(!g.includes('FAILED'), 'no failure claim from silence')
+})
+
+test('M6: only a directly OBSERVED failed attempt marks FAILED and reports', () => {
+  let { tasks, currentTaskId } = createTask([], 1, 0, 'please commit')
+  tasks = addObligations(tasks, currentTaskId, ['git_commit'])
+  tasks = markDeliveryFailure(tasks, currentTaskId, ['git_commit'], 'git commit -> tool error')
+  const state = { tasks, currentTaskId }
+  assert.equal(tasks[0].obligations[0].status, 'FAILED')
+  assert.deepEqual(deliveryGaps(state), ['git_commit'])
+  const cl = deliveryChecklist(state)
+  assert.ok(cl.includes('git_commit'), 'checklist names the failed obligation')
+  assert.ok(guidanceText(CFG, state).includes('FAILED'))
+})
+
+test('M6: projection marks FAILED only on a real errored delivery tool result', () => {
+  const def = makeProjectionDefinition(CFG)
+  let s = def.init({ id: 's1' }, 0)
+  s = def.apply(s, { type: 'user/message', seq: 1, data: { turn: 1, role: 'user', content: [{ type: 'text', text: '请提交到 github' }] } })
+  s = def.apply(s, { type: 'tool/call', seq: 2, data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'git commit -m x' }) } })
+  // No result yet: obligation must still be PENDING and silent.
+  assert.equal(s.tasks[0].obligations[0].status, 'PENDING')
+  assert.deepEqual(deliveryGaps(s), [])
+  // An errored result for the delivery command -> FAILED.
+  s = def.apply(s, { type: 'tool/result', seq: 3, data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, isError: true, content: [{ type: 'text', text: 'fatal: not a git repository' }] } } })
+  assert.equal(s.tasks[0].obligations[0].status, 'FAILED')
+  assert.deepEqual(deliveryGaps(s), ['git_commit'])
+  assert.doesNotThrow(() => stateSchema.parse(s))
 })
 
 // ---------- M1: decision ledger ----------------------------------------------
