@@ -1,24 +1,30 @@
 /**
  * DSH DriftGuard — targeted fixes for long, drifting agent runs.
  *
- * Phase 1 (this bundle):
- *   M0  evidence projection  — pure fold of committed Session events
- *   M1  decision discipline  — compact system-prompt guidance from that state
- *   M5  credential guard     — monotonic ToolGuard denies inline secrets; results scrubbed
- *   M3  context optimizer    — bounded model-facing tool output (lossless log untouched)
- *   nudge                    — agent.inject() a short status note on long/repetitive runs
+ * Correctness-first modules (this bundle):
+ *   M0  evidence projection  — pure fold of committed Session events (state v3)
+ *   M1  decision ledger      — DECISION: lines folded into a per-task decision list
+ *   M2  task manager         — todo snapshots + call/result-correlated write status
+ *   M3  context optimizer    — whole-result token budget on model-facing content
+ *   M4  scope guard          — OFF by default; operation-level soft hints
+ *   M5  credential guard     — classified ToolGuard; variable refs not false-flagged
+ *   M6  delivery guard       — task-scoped obligations from explicit requests only
+ *   nudge                    — agent.inject() short status note on long/repetitive runs
  *
  * Hard controls (guard) and soft guidance (prompt/inject) are kept separate:
  * only the credential guard can veto a call; everything else delegates first.
+ * All key judgements derive from committed session events via the projection —
+ * never from keyword guesses in reasoning.
  */
 
 import { configSchema } from './lib/schema.js'
 import { credentialGuard, redactContent } from './lib/redaction.js'
 import { trimContent } from './lib/trimming.js'
 import {
-  makeProjectionDefinition, guidanceText, scopeWarning,
-  deliveryChecklist, scopeSignalInText,
+  makeProjectionDefinition, guidanceText,
+  scopeWarning, deliveryChecklist,
 } from './lib/monitor.js'
+import { classifyOperation, scopeSignalsForOperation } from './lib/taskmodel.js'
 
 export const Config = configSchema({
   systemPromptOrder: { type: 'number', default: 10150 },
@@ -30,9 +36,9 @@ export const Config = configSchema({
   nudgeEveryCalls: { type: 'number', default: 25 },
   repeatedReadThreshold: { type: 'number', default: 3 },
   enableNudges: { type: 'boolean', default: true },
-  // M4 — scope guard (soft): inject a confirmation nudge on scope-creep signals.
-  enableScopeGuard: { type: 'boolean', default: true },
-  // M6 — delivery guard: inject a checklist on turn-stopping when obligations are unmet.
+  // M4 — scope guard: OFF by default (text-keyword heuristics were too noisy).
+  enableScopeGuard: { type: 'boolean', default: false },
+  // M6 — delivery guard: task-scoped obligations from explicit user requests only.
   enableDeliveryGuard: { type: 'boolean', default: true },
   credentialGuardTools: {
     type: 'array',
@@ -67,7 +73,7 @@ export async function apply(ctx, config) {
     nudgeEveryCalls: Math.max(config.nudgeEveryCalls ?? 25, 1),
     repeatedReadThreshold: Math.max(config.repeatedReadThreshold ?? 3, 1),
     enableNudges: config.enableNudges ?? true,
-    enableScopeGuard: config.enableScopeGuard ?? true,
+    enableScopeGuard: config.enableScopeGuard ?? false,
     enableDeliveryGuard: config.enableDeliveryGuard ?? true,
     credentialGuardTools: config.credentialGuardTools,
   }
@@ -81,7 +87,7 @@ export async function apply(ctx, config) {
     return session ? projection.stateOf(session) : undefined
   }
 
-  // M1 — compact, current guidance in the system prompt (soft, never vetoes).
+  // M1 + M2 + M6 — compact, current guidance in the system prompt (soft, never vetoes).
   ctx.systemPrompt.section({
     name: 'DRIFTGUARD',
     order: cfg.systemPromptOrder,
@@ -111,12 +117,40 @@ export async function apply(ctx, config) {
 
   // Per-session, non-persisted bookkeeping for one-shot nudges.
   const nudged = new WeakMap()
-  const scopeNudged = new WeakSet()
+  // scopeNudged: session -> Set<"taskId:kind:target"> so a hint fires once per
+  // (task, signal kind, target), not once per whole session.
+  const scopeNudged = new WeakMap()
   const deliveryNudged = new WeakMap()
 
+  // M4 — operation-level soft scope hints (OPT-IN). Delegate first; never veto.
+  // Signals come from classifying the actual tool operation, not from reasoning text.
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const decision = await next()
+    if (!cfg.enableScopeGuard || !exec.agent || decision.kind !== 'allow') return decision
+    const op = classifyOperation(exec.name, exec.arguments)
+    const signals = scopeSignalsForOperation(op)
+    if (!signals.length) return decision
+    const state = stateFor(exec.agent)
+    const taskId = state?.currentTaskId ?? '?'
+    const seen = scopeNudged.get(exec.agent.session) ?? new Set()
+    let changed = false
+    for (const sig of signals) {
+      const key = `${taskId}:${sig.kind}:${sig.target ?? ''}`
+      if (!seen.has(key)) { seen.add(key); changed = true }
+    }
+    if (changed) {
+      scopeNudged.set(exec.agent.session, seen)
+      exec.agent.inject(notice(
+        scopeWarning({ scopeSignals: signals }, cfg),
+        'driftguard scope check',
+      ))
+    }
+    return decision
+  })
+
   // Nudge — queue (do not wake) a short status note when a run gets long or
-  // starts re-reading the same target.
-  ctx.on('agent/pre-step', ({ agent, messages }, next) => {
+  // starts re-reading the same target. No reasoning-keyword scope guessing here.
+  ctx.on('agent/pre-step', ({ agent }, next) => {
     if (agent) {
       const state = stateFor(agent)
       if (state) {
@@ -130,34 +164,24 @@ export async function apply(ctx, config) {
           nudged.set(agent.session, calls)
           agent.inject(notice(guidanceText(cfg, state), 'driftguard status nudge'))
         }
-
-        // M4 — scope guard (soft): one confirmation nudge when reasoning shows
-        // a scope-creep signal. We read messages directly (pre-step carries the
-        // current reasoning) rather than waiting for the projection to fold.
-        if (cfg.enableScopeGuard && !scopeNudged.has(agent.session)) {
-          const reasoning = (messages ?? [])
-            .map((m) => (m?.content ?? []).map((b) => (b && b.text) || '').join(' '))
-            .join(' ')
-          if (scopeSignalInText(reasoning)) {
-            scopeNudged.add(agent.session)
-            agent.inject(notice(
-              scopeWarning(cfg, { scopeSignals: 1 }),
-              'driftguard scope check',
-            ))
-          }
-        }
       }
     }
     return next()
   })
 
-  // M6 — delivery guard: on turn-stopping, if the user asked for a deliverable
-  // (schedule/deploy/commit) that has no artifact, queue a checklist so it is
-  // reflected in the final reply. Serial event (no next); must not block stop.
+  // M6 — task-scoped delivery guard on turn-stopping. Only fires when the
+  // CURRENT task has an unmet obligation created by an explicit user request;
+  // negations, discussion and hypotheticals never create obligations (taskmodel).
+  // Serial event (no next); must not block stop.
   ctx.on('agent/turn-stopping', async ({ agent, turn }) => {
     if (!cfg.enableDeliveryGuard || !agent) return
     const state = stateFor(agent)
-    if (!state || (state.todos.length === 0 && state.deliveryVerbs.length === 0)) return
+    if (!state) return
+    const task = (state.tasks ?? []).find((t) => t.id === state.currentTaskId)
+    const unmet = (task?.obligations ?? []).some(
+      (o) => o.status === 'PENDING' || o.status === 'IN_PROGRESS',
+    )
+    if (!unmet) return
     const checklist = deliveryChecklist(state)
     if (checklist && deliveryNudged.get(agent.session) !== turn) {
       deliveryNudged.set(agent.session, turn)
