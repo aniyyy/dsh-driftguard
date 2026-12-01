@@ -1,5 +1,5 @@
 /**
- * DSH Agent Optimizer — targeted fixes for long, drifting agent runs.
+ * DSH DriftGuard — targeted fixes for long, drifting agent runs.
  *
  * Phase 1 (this bundle):
  *   M0  evidence projection  — pure fold of committed Session events
@@ -49,7 +49,7 @@ function notice(text, summary) {
     role: 'user',
     content: Object.freeze([Object.freeze({ type: 'text', text })]),
     source: Object.freeze({
-      kind: 'agent-optimizer',
+      kind: 'driftguard',
       form: 'notice',
       summary: String(summary).slice(0, 120),
     }),
@@ -83,7 +83,7 @@ export async function apply(ctx, config) {
 
   // M1 — compact, current guidance in the system prompt (soft, never vetoes).
   ctx.systemPrompt.section({
-    name: 'AGENT_OPTIMIZER',
+    name: 'DRIFTGUARD',
     order: cfg.systemPromptOrder,
     interpolate: false,
     text: (context) => guidanceText(cfg, stateFor(context.agent)),
@@ -91,7 +91,7 @@ export async function apply(ctx, config) {
 
   // M5 — HARD denial: monotonic ToolGuard, cannot be undone by later listeners.
   if (cfg.blockInlineCredentials) {
-    ctx.effect(() => ctx.tools.guard(credentialGuard(cfg)), 'agent-optimizer/credential-guard')
+    ctx.effect(() => ctx.tools.guard(credentialGuard(cfg)), 'driftguard/credential-guard')
   }
 
   // M3 + M5 — rewrite only the model-facing content of a tool result.
@@ -128,7 +128,7 @@ export async function apply(ctx, config) {
           state.repeatedReadStreak >= cfg.repeatedReadThreshold && calls - last >= 2
         if (longRun || reRead) {
           nudged.set(agent.session, calls)
-          agent.inject(notice(guidanceText(cfg, state), 'agent-optimizer status nudge'))
+          agent.inject(notice(guidanceText(cfg, state), 'driftguard status nudge'))
         }
 
         // M4 — scope guard (soft): one confirmation nudge when reasoning shows
@@ -142,7 +142,7 @@ export async function apply(ctx, config) {
             scopeNudged.add(agent.session)
             agent.inject(notice(
               scopeWarning(cfg, { scopeSignals: 1 }),
-              'agent-optimizer scope check',
+              'driftguard scope check',
             ))
           }
         }
@@ -161,7 +161,7 @@ export async function apply(ctx, config) {
     const checklist = deliveryChecklist(state)
     if (checklist && deliveryNudged.get(agent.session) !== turn) {
       deliveryNudged.set(agent.session, turn)
-      agent.inject(notice(checklist, 'agent-optimizer delivery checklist'))
+      agent.inject(notice(checklist, 'driftguard delivery checklist'))
     }
   })
 }

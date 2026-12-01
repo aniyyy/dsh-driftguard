@@ -3,8 +3,8 @@
 > DeepSeek Harness 插件：针对长任务 Agent 的"漂移"问题——决策反复、重复读取、
 > 输出失控、范围蔓延、明文凭据、任务烂尾——提供一套**可开关、可审计**的纠正机制。
 
-本仓库的 npm 包名 / bundle id 是 `dsh-agent-optimizer`（已在本机 DSH 配置中注册，
-改动包名会导致插件失效），仓库名 `dsh-driftguard` 只是项目代号。二者指同一个东西。
+> 安装：`plugin_manager install_bundle` 指向本地目录，随后重启 DSH。包名 / bundle id 为
+> `dsh-driftguard`；修改包名后需要在 DSH 中重新注册插件才会生效。
 
 ## 能力一览
 
@@ -38,8 +38,8 @@
 plugin_manager install_bundle  <本仓库的绝对路径>
 ```
 
-`cordis.patch.yml` 会插入 id 为 `agent-optimizer` 的 bundle。安装后按提示**重启 DSH**；
-重启后可用 `cordis_inspect_query` 检查 `AGENT_OPTIMIZER` 提示段是否已注册。
+`cordis.patch.yml` 会插入 id 为 `driftguard` 的 bundle。安装后按提示**重启 DSH**；
+重启后可用 `cordis_inspect_query` 检查 `DRIFTGUARD` 提示段是否已注册。
 
 ## 配置
 
@@ -88,6 +88,6 @@ plugin_manager install_bundle  <本仓库的绝对路径>
 在本机 DSH（重启后）实测：
 
 - `DB_PASSWORD=fakesecret123 echo ...` → M5 硬拒绝，错误信息中不含明文密码
-- 15,017 字符的工具输出 → M3 裁剪并标注 `[agent-optimizer: 3017 chars omitted ...]`
+- 15,017 字符的工具输出 → M3 裁剪并标注 `[driftguard: 3017 chars omitted ...]`
 - 常驻提示中出现任务漂移、范围纪律、交付义务检查等当前状态行
 - 读源码文件里出现的 `PASSWORD=...` → 不被误拦截

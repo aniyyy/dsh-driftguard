@@ -1,4 +1,4 @@
-# Agent Optimizer
+# DriftGuard
 
 A targeted fix for the failure patterns seen in long agent runs: decision
 oscillation, repeated file reads, unbounded tool output, scope creep, and
