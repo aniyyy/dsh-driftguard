@@ -102,13 +102,26 @@ test('M6: task isolation — obligation in other task does not leak', () => {
 })
 
 // ---------- M1: decision ledger ----------------------------------------------
-test('M1: DECISION line folds, revision bumps on change', () => {
+test('M1: DECISION line folds, reversal supersedes instead of overwriting', () => {
   let d = applyDecisionLine([], 'DECISION: storage => SQLite （fast local）')
   assert.equal(d.length, 1)
   assert.equal(d[0].status, 'CONFIRMED')
   d = applyDecisionLine(d, 'DECISION: storage => Postgres （needs server）')
-  assert.equal(d[0].status, 'REVISED')
-  assert.equal(d[0].revision, 2)
+  // A reversal must stay visible: the old decision is kept as SUPERSEDED and a
+  // new entry carries the higher revision, so the reversal can be questioned.
+  assert.equal(d.length, 2)
+  assert.equal(d[0].status, 'SUPERSEDED')
+  assert.equal(d[1].status, 'CONFIRMED')
+  assert.equal(d[1].revision, 2)
+  assert.equal(d[1].decision, 'Postgres')
+})
+
+test('M1: PROPOSED is upgraded in place by a later CONFIRM', () => {
+  let d = applyDecisionLine([], 'PROPOSED: storage => session project')
+  assert.equal(d[0].status, 'PROPOSED')
+  d = applyDecisionLine(d, 'DECISION: storage => session project')
+  assert.equal(d.length, 1, 'confirming the same decision must not create a second entry')
+  assert.equal(d[0].status, 'CONFIRMED')
 })
 
 // ---------- M2: artifact status & drift --------------------------------------
