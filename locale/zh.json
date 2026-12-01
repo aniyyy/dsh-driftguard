@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent 优化器",
+    "description": "通过决策纪律、任务与范围守卫、交付检查、工具输出限流与内联凭据防护，改善长任务 Agent 运行质量。",
+    "detail": "detail/DETAIL.md"
+  }
+}

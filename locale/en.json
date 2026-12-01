@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent Optimizer",
+    "description": "Improves long agent runs with decision discipline, task and scope guards, delivery checks, bounded tool output, and inline-credential protection.",
+    "detail": "detail/DETAIL.md"
+  }
+}

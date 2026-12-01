@@ -1,0 +1,31 @@
+{
+  "name": "dsh-agent-optimizer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Targeted optimizer for long agent runs: evidence collection, decision/task discipline, context trimming, scope and credential guards. Runtime dependency-free (validators are inlined).",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "detail"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "manifestVersion": 1
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
+  }
+}
