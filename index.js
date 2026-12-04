@@ -1,20 +1,21 @@
 /**
- * DSH DriftGuard — targeted fixes for long, drifting agent runs.
+ * DSH DriftGuard - targeted fixes for long, drifting agent runs.
  *
- * Correctness-first modules (this bundle):
- *   M0  evidence projection  — pure fold of committed Session events (state v3)
- *   M1  decision ledger      — DECISION: lines folded into a per-task decision list
- *   M2  task manager         — todo snapshots + call/result-correlated write status
- *   M3  context optimizer    — whole-result token budget on model-facing content
- *   M4  scope guard          — OFF by default; operation-level soft hints
- *   M5  credential guard     — classified ToolGuard; variable refs not false-flagged
- *   M6  delivery guard       — task-scoped obligations from explicit requests only
- *   nudge                    — agent.inject() short status note on long/repetitive runs
+ * v2 modules (all thresholds derived from two replayed session logs):
+ *   M0  evidence projection  - pure fold of committed Session events (state v4)
+ *   M1  decision ledger      - DECISION: lines folded into a per-task list
+ *   M2  task manager         - todo snapshots + call/result-correlated writes
+ *   M3  context optimizer    - whole-result token budget on model-facing content
+ *   M4  scope guard          - OFF by default; operation-level soft hints
+ *   M5  credential guard     - classified ToolGuard; variable refs not flagged
+ *   M6  delivery guard       - obligations from explicit requests only
+ *   M7  activity limits      - active time / reasoning / touch / root / jobs /
+ *                              self-question anomalies with escalating levels
  *
- * Hard controls (guard) and soft guidance (prompt/inject) are kept separate:
- * only the credential guard can veto a call; everything else delegates first.
- * All key judgements derive from committed session events via the projection —
- * never from keyword guesses in reasoning.
+ * Hard controls (guard, pre-execute) and soft guidance (prompt, inject) stay
+ * separate. The ONLY new veto is the level-3 converge gate, and it can only
+ * fire after the model itself announced a wrap-up it did not produce, or kept
+ * re-asking one question it never put to the user.
  */
 
 import { configSchema } from './lib/schema.js'
@@ -24,6 +25,9 @@ import {
   makeProjectionDefinition, guidanceText,
   scopeWarning, deliveryChecklist,
 } from './lib/monitor.js'
+import {
+  detectAnomalies, freshAnomalies, anomalyText, maxLevel, CONVERGE_ALLOW,
+} from './lib/limits.js'
 import { classifyOperation, scopeSignalsForOperation } from './lib/taskmodel.js'
 
 export const Config = configSchema({
@@ -31,14 +35,38 @@ export const Config = configSchema({
   blockInlineCredentials: { type: 'boolean', default: true },
   redactResultCredentials: { type: 'boolean', default: true },
   trimResultOutput: { type: 'boolean', default: true },
-  outputCapChars: { type: 'number', default: 12000 },
-  nudgeAfterCalls: { type: 'number', default: 30 },
-  nudgeEveryCalls: { type: 'number', default: 25 },
-  repeatedReadThreshold: { type: 'number', default: 3 },
+  outputCapChars: { type: 'number', default: 8000 },
   enableNudges: { type: 'boolean', default: true },
-  // M4 — scope guard: OFF by default (text-keyword heuristics were too noisy).
+  // --- M7 activity limits (see lib/limits.js for the measurements) --------
+  // Generation minutes, not wall clock: wall clock includes tool execution and
+  // user latency. Corpus: 158 turns, generation time up to 40 min.
+  genSoftMinutes: { type: 'number', default: 10 },
+  genHardMinutes: { type: 'number', default: 20 },
+  // Consecutive VISIBLE steps that overturn an earlier conclusion. Corpus: 131
+  // turns, only one ever exceeded 1 (peak 12).
+  reversalSoft: { type: 'number', default: 2 },
+  reversalHard: { type: 'number', default: 3 },
+  wallCapMinutes: { type: 'number', default: 30 },
+  idleGapSeconds: { type: 'number', default: 20 },
+  reasoningSoftChars: { type: 'number', default: 12000 },
+  reasoningHardChars: { type: 'number', default: 20000 },
+  reasoningHardStreak: { type: 'number', default: 2 },
+  silentStepsHard: { type: 'number', default: 8 },
+  touchSoft: { type: 'number', default: 5 },
+  touchHard: { type: 'number', default: 8 },
+  fullReadLimit: { type: 'number', default: 2 },
+  workspaceRoots: { type: 'array', default: [] },
+  // Advisory only. Two or three repositories in one investigation is normal;
+  // leaving the configured roots entirely is the real failure mode.
+  rootSwitchLimit: { type: 'number', default: 30 },
+  rootEscapeLimit: { type: 'number', default: 3 },
+  pendingJobWarn: { type: 'number', default: 2 },
+  selfQuestionLimit: { type: 'number', default: 3 },
+  enableClarifyGate: { type: 'boolean', default: true },
+  convergeGateArmed: { type: 'boolean', default: true },
+  // M4 - scope guard: OFF by default (text-keyword heuristics were too noisy).
   enableScopeGuard: { type: 'boolean', default: false },
-  // M6 — delivery guard: task-scoped obligations from explicit user requests only.
+  // M6 - delivery guard: task-scoped obligations from explicit requests only.
   enableDeliveryGuard: { type: 'boolean', default: true },
   credentialGuardTools: {
     type: 'array',
@@ -62,23 +90,47 @@ function notice(text, summary) {
   })
 }
 
+function positive(value, fallback) {
+  const number = Number(value)
+  if (!Number.isFinite(number) || number <= 0) return fallback
+  return number
+}
+
 export async function apply(ctx, config) {
+  const raw = config ?? {}
   const cfg = {
-    systemPromptOrder: config.systemPromptOrder ?? 10150,
-    blockInlineCredentials: config.blockInlineCredentials ?? true,
-    redactResultCredentials: config.redactResultCredentials ?? true,
-    trimResultOutput: config.trimResultOutput ?? true,
-    outputCapChars: Math.max(config.outputCapChars ?? 12000, 200),
-    nudgeAfterCalls: Math.max(config.nudgeAfterCalls ?? 30, 1),
-    nudgeEveryCalls: Math.max(config.nudgeEveryCalls ?? 25, 1),
-    repeatedReadThreshold: Math.max(config.repeatedReadThreshold ?? 3, 1),
-    enableNudges: config.enableNudges ?? true,
-    enableScopeGuard: config.enableScopeGuard ?? false,
-    enableDeliveryGuard: config.enableDeliveryGuard ?? true,
-    credentialGuardTools: config.credentialGuardTools,
+    systemPromptOrder: Number(raw.systemPromptOrder ?? 10150),
+    blockInlineCredentials: raw.blockInlineCredentials ?? true,
+    redactResultCredentials: raw.redactResultCredentials ?? true,
+    trimResultOutput: raw.trimResultOutput ?? true,
+    outputCapChars: Math.max(Number(raw.outputCapChars ?? 8000), 200),
+    enableNudges: raw.enableNudges ?? true,
+    genSoftMinutes: positive(raw.genSoftMinutes, 10),
+    genHardMinutes: positive(raw.genHardMinutes, 20),
+    reversalSoft: positive(raw.reversalSoft, 2),
+    reversalHard: positive(raw.reversalHard, 3),
+    wallCapMinutes: positive(raw.wallCapMinutes, 30),
+    idleGapSeconds: positive(raw.idleGapSeconds, 20),
+    reasoningSoftChars: positive(raw.reasoningSoftChars, 12000),
+    reasoningHardChars: positive(raw.reasoningHardChars, 20000),
+    reasoningHardStreak: positive(raw.reasoningHardStreak, 2),
+    silentStepsHard: positive(raw.silentStepsHard, 8),
+    touchSoft: positive(raw.touchSoft, 5),
+    touchHard: positive(raw.touchHard, 8),
+    fullReadLimit: positive(raw.fullReadLimit, 2),
+    workspaceRoots: Array.isArray(raw.workspaceRoots) ? raw.workspaceRoots.filter((r) => typeof r === 'string') : [],
+    rootSwitchLimit: positive(raw.rootSwitchLimit, 30),
+    rootEscapeLimit: positive(raw.rootEscapeLimit, 3),
+    pendingJobWarn: positive(raw.pendingJobWarn, 2),
+    selfQuestionLimit: positive(raw.selfQuestionLimit, 3),
+    enableClarifyGate: raw.enableClarifyGate ?? true,
+    convergeGateArmed: raw.convergeGateArmed ?? true,
+    enableScopeGuard: raw.enableScopeGuard ?? false,
+    enableDeliveryGuard: raw.enableDeliveryGuard ?? true,
+    credentialGuardTools: raw.credentialGuardTools,
   }
 
-  // M0 — per-session evidence projection over the committed session log.
+  // M0 - per-session evidence projection over the committed session log.
   // register() is effect-owned; do not manually dispose its handle.
   const projection = await ctx.sessionProjections.register(makeProjectionDefinition(cfg))
 
@@ -87,25 +139,27 @@ export async function apply(ctx, config) {
     return session ? projection.stateOf(session) : undefined
   }
 
-  // M1 + M2 + M6 — compact, current guidance in the system prompt (soft, never vetoes).
+  // M1 + M2 + M6 + M7 - compact current guidance in the system prompt.
   ctx.systemPrompt.section({
     name: 'DRIFTGUARD',
     order: cfg.systemPromptOrder,
     interpolate: false,
-    text: (context) => guidanceText(cfg, stateFor(context.agent)),
+    text: (context) => {
+      const state = stateFor(context.agent)
+      return guidanceText(cfg, state, detectAnomalies(state, cfg))
+    },
   })
 
-  // M5 — HARD denial: monotonic ToolGuard, cannot be undone by later listeners.
+  // M5 - HARD denial: monotonic ToolGuard, cannot be undone by later listeners.
   if (cfg.blockInlineCredentials) {
     ctx.effect(() => ctx.tools.guard(credentialGuard(cfg)), 'driftguard/credential-guard')
   }
 
-  // M3 + M5 — rewrite only the model-facing content of a tool result.
+  // M3 + M5 - rewrite only the model-facing content of a tool result.
   // Session log stays lossless; we never touch the stored tool/result event.
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     if (decision.kind !== 'accept') return decision
-    // Structured-value results carry no text blocks to scrub/trim.
     if (Object.hasOwn(decision, 'value')) return decision
     const source = decision.content ?? result?.content
     if (!Array.isArray(source)) return decision
@@ -115,18 +169,51 @@ export async function apply(ctx, config) {
     return { ...decision, content }
   })
 
-  // Per-session, non-persisted bookkeeping for one-shot nudges.
-  const nudged = new WeakMap()
-  // scopeNudged: session -> Set<"taskId:kind:target"> so a hint fires once per
-  // (task, signal kind, target), not once per whole session.
+  // Per-session bookkeeping that must not be persisted into projection state.
+  const sentAnomalies = new WeakMap()
+  const gateArmedAt = new WeakMap()
   const scopeNudged = new WeakMap()
   const deliveryNudged = new WeakMap()
 
-  // M4 — operation-level soft scope hints (OPT-IN). Delegate first; never veto.
-  // Signals come from classifying the actual tool operation, not from reasoning text.
+  const sentFor = (session) => {
+    let list = sentAnomalies.get(session)
+    if (!list) { list = []; sentAnomalies.set(session, list) }
+    return list
+  }
+
+  // M4 - operation-level soft scope hints (OPT-IN). Delegate first; never veto.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
-    if (!cfg.enableScopeGuard || !exec.agent || decision.kind !== 'allow') return decision
+    if (!exec.agent) return decision
+
+    // M7 - level-3 converge gate. Refuse non-essential tools ONLY while an
+    // announced wrap-up is still missing, or a self-question has been re-asked
+    // past the limit without ever being put to the user. The gate is released
+    // as soon as the model writes text or calls ask_user_question/write/edit.
+    if (cfg.convergeGateArmed && decision.kind === 'allow') {
+      const state = stateFor(exec.agent)
+      const name = String(exec.name ?? '')
+      // A three-step turn must never be gated: the turn counters are still
+      // warming up and the model has had no chance to write anything.
+      const ready = (state?.step ?? 0) >= 8
+      if (state && ready && maxLevel(detectAnomalies(state, cfg)) >= 3 && !CONVERGE_ALLOW.includes(name)) {
+        const armed = gateArmedAt.get(exec.agent.session) ?? false
+        if (armed) {
+          return {
+            kind: 'deny',
+            reason: 'DriftGuard level-3 converge gate: ' +
+              'you have reached the convergence limit for this turn (see the DRIFTGUARD status note). ' +
+              'Write the conclusion you already have, or ask the user the open question with ' +
+              'ask_user_question, before running another search or shell command.',
+          }
+        }
+        gateArmedAt.set(exec.agent.session, true)
+      } else if (state && maxLevel(detectAnomalies(state, cfg)) < 3) {
+        gateArmedAt.set(exec.agent.session, false)
+      }
+    }
+
+    if (!cfg.enableScopeGuard || decision.kind !== 'allow') return decision
     const op = classifyOperation(exec.name, exec.arguments)
     const signals = scopeSignalsForOperation(op)
     if (!signals.length) return decision
@@ -135,7 +222,7 @@ export async function apply(ctx, config) {
     const seen = scopeNudged.get(exec.agent.session) ?? new Set()
     let changed = false
     for (const sig of signals) {
-      const key = `${taskId}:${sig.kind}:${sig.target ?? ''}`
+      const key = taskId + ':' + sig.kind + ':' + (sig.target ?? '')
       if (!seen.has(key)) { seen.add(key); changed = true }
     }
     if (changed) {
@@ -148,28 +235,24 @@ export async function apply(ctx, config) {
     return decision
   })
 
-  // Nudge — queue (do not wake) a short status note when a run gets long or
-  // starts re-reading the same target. No reasoning-keyword scope guessing here.
+  // M7 - anomaly nudge. Fires only for a NEW kind:level pair, so escalation
+  // still reaches the model while the same reminder is never re-sent verbatim.
   ctx.on('agent/pre-step', ({ agent }, next) => {
-    if (agent) {
+    if (agent && cfg.enableNudges) {
       const state = stateFor(agent)
       if (state) {
-        const calls = state.toolCalls
-        const last = nudged.get(agent.session) ?? 0
-        const longRun = cfg.enableNudges &&
-          calls >= cfg.nudgeAfterCalls && calls - last >= cfg.nudgeEveryCalls
-        const reRead = cfg.enableNudges &&
-          state.repeatedReadStreak >= cfg.repeatedReadThreshold && calls - last >= 2
-        if (longRun || reRead) {
-          nudged.set(agent.session, calls)
-          agent.inject(notice(guidanceText(cfg, state), 'driftguard status nudge'))
+        const sent = sentFor(agent.session)
+        const fresh = freshAnomalies(detectAnomalies(state, cfg), sent)
+        if (fresh.length) {
+          for (const anomaly of fresh) sent.push({ kind: anomaly.kind, level: anomaly.level })
+          agent.inject(notice(anomalyText(fresh, state, cfg), 'driftguard status nudge'))
         }
       }
     }
     return next()
   })
 
-  // M6 — task-scoped delivery guard on turn-stopping. Only fires when the
+  // M6 - task-scoped delivery guard on turn-stopping. Only fires when the
   // CURRENT task has an obligation that was DIRECTLY OBSERVED to fail in THIS
   // session (status FAILED). PENDING/IN_PROGRESS stay silent: this projection
   // is per-session and cannot see a commit made in another session or on the

@@ -29,13 +29,28 @@ inline credential exposure.
 - **Delivery guard (M6).** On `agent/turn-stopping`, when the user asked for a
   scheduled job / deploy / commit that has no artifact, a structured delivery
   checklist is injected so it appears in the final reply instead of ending silently.
-- **Nudge.** On a long or repetitive run, a short status note is queued with
-  `agent.inject()` (it does not wake the agent).
+- **Drift limits (M7).** `lib/limits.js` derives level-1/2/3 anomalies from
+  the projection only: generation minutes (per-step, wall idle excluded),
+  consecutive self-reversals in visible text (e.g. "the 10-minute value
+  overturns my earlier conclusion"), reasoning block size, consecutive
+  silent steps, per-file touch count, full re-reads, repository escapes,
+  uncollected background jobs, and unresolved ambiguity. Only NEW
+  escalations are injected; the same reminder is never re-sent verbatim.
+- **Converge gate.** At level 3 the pre-execute hook refuses tools outside
+  `CONVERGE_ALLOW` (`ask_user_question`, `write`, `edit`, `todo_write`,
+  `present`, `job_output`, `job_kill`, `job_list`) so the only way forward
+  is to write the conclusion or ask the user. It never fires before step 8.
 
 ## Design boundaries
 
-- Hard control and soft guidance are separate: only the credential guard can
-  veto a call. Guidance is prompt text and injected notices only.
+- Hard control and soft guidance are separate: the credential guard vetoes a
+  call, and the level-3 converge gate vetoes non-converging tools. Everything
+  else is prompt text and injected notices.
+- Measurement is mechanical, never semantic: file identity comes from paths
+  and line ranges, ambiguity from re-quoted request shingles plus hedge words
+  with no visible output, reversal loops from repeated self-correction words
+  in visible text, and time from per-step generation time (wall idle is not
+  model work).
 - No generic compaction hook exists in this DSH version; recovery is a compact
   re-injected snapshot, not a compaction interceptor.
 - No hand-rolled SQLite: per-session state lives in a projection derived from
@@ -45,6 +60,12 @@ inline credential exposure.
 
 ## Configuration
 
-All tunables live in the plugin Config: output cap, nudge thresholds,
-repeat-read threshold, credential-guard tool list, and toggles for each layer.
-Secrets are never stored in config.
+All tunables live in the plugin Config: output cap (`outputCapChars` 8000),
+generation-time limits (`genSoftMinutes` / `genHardMinutes` 10/20),
+reversal-loop limits (`reversalSoft` / `reversalHard` 2/3), reasoning
+limits (`reasoningSoftChars` / `reasoningHardChars` 12000/20000),
+`reasoningHardStreak`, `silentStepsHard`, `touchSoft` / `touchHard` /
+`fullReadLimit`, `workspaceRoots` / `rootSwitchLimit` /
+`rootEscapeLimit` (3), `pendingJobWarn`, `selfQuestionLimit`,
+`enableClarifyGate`, `convergeGateArmed`, the credential-guard tool list,
+and toggles for each layer. Secrets are never stored in config.

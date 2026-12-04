@@ -18,13 +18,24 @@ import {
   markDeliveryFailure,
 } from '../lib/taskmodel.js'
 import {
-  makeProjectionDefinition, guidanceText, stateSchema, KEY,
+  makeProjectionDefinition, guidanceText, stateSchema, KEY, requestShingles, echoesRequest,
 } from '../lib/monitor.js'
+import {
+  detectAnomalies, freshAnomalies, maxLevel, CONVERGE_ALLOW,
+} from '../lib/limits.js'
+import {
+  extractFileAccess, rootOf, recordTouch, hedgeScore, extractSelfQuestions, looksLikeRootPath,
+} from '../lib/access.js'
+import { redactText } from '../lib/redaction.js'
 
 const CFG = {
   systemPromptOrder: 10150, blockInlineCredentials: true,
   redactResultCredentials: true, trimResultOutput: true, outputCapChars: 2000,
-  nudgeAfterCalls: 30, nudgeEveryCalls: 25, repeatedReadThreshold: 3,
+  idleGapSeconds: 20, activeSoftMinutes: 6, activeHardMinutes: 12, wallCapMinutes: 30,
+  reasoningSoftChars: 12000, reasoningHardChars: 20000, reasoningHardStreak: 2,
+  silentStepsHard: 8, touchSoft: 5, touchHard: 8, fullReadLimit: 2,
+  workspaceRoots: [], rootSwitchLimit: 30, rootEscapeLimit: 2,
+  pendingJobWarn: 2, selfQuestionLimit: 3, enableClarifyGate: true, convergeGateArmed: true,
   enableNudges: true, enableScopeGuard: false, enableDeliveryGuard: true,
   credentialGuardTools: ['bash', 'shell', 'exec', 'run', 'run_script'],
 }
@@ -210,7 +221,7 @@ test('M4: scope signals come from operations, and are off by default', () => {
 test('M0: projection folds real event shapes and validates state', () => {
   const def = makeProjectionDefinition(CFG)
   assert.equal(def.key, KEY)
-  assert.equal(def.stateVersion, 3)
+  assert.equal(def.stateVersion, 5)
   let s = def.init({ id: 's1' }, 0)
   s = def.apply(s, { type: 'tool/call', seq: 1, data: { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: JSON.stringify({ file_path: '/x/a.txt' }) } })
   s = def.apply(s, { type: 'user/message', seq: 2, data: { turn: 1, role: 'user', content: [{ type: 'text', text: '请提交到 github' }] } })
@@ -228,4 +239,140 @@ test('Config applies defaults via StandardSchemaV1', () => {
   const result = configSchema({ n: { type: 'number', default: 7 }, on: { type: 'boolean', default: true } })['~standard'].validate({})
   assert.equal(result.value.n, 7)
   assert.equal(result.value.on, true)
+})
+
+// ---------- v2: file access measurement --------------------------------------
+const ROOTS = ['/w/fukeman-manage', '/w/fukeman-api', '/w/fukeman_shop']
+
+test('v2 access: a grep flag is never a file, the real file is counted', () => {
+  const accesses = extractFileAccess('bash', {
+    command: "grep -rn --include=*.java 'payRemind' /w/fukeman-manage/src/main/java",
+  })
+  const paths = accesses.map((a) => a.path)
+  assert.ok(paths.some((p) => p.endsWith('src/main/java')), 'the searched directory must be seen')
+  assert.ok(!paths.some((p) => p.includes('*.java')), 'a glob flag is not a file path')
+})
+
+test('v2 access: disjoint line ranges are progress, not a re-read', () => {
+  let touches = []
+  touches = recordTouch(touches, { path: '/w/a/StoreOrderServiceImpl.java', ranges: [{ start: 690, end: 730 }] }, 1)
+  touches = recordTouch(touches, { path: '/w/a/StoreOrderServiceImpl.java', ranges: [{ start: 2090, end: 2125 }] }, 2)
+  assert.equal(touches[0].count, 2)
+  assert.equal(touches[0].repeatCount, 0, 'different windows of one file is incremental coverage')
+  touches = recordTouch(touches, { path: '/w/a/StoreOrderServiceImpl.java', ranges: [{ start: 700, end: 720 }] }, 3)
+  assert.equal(touches[0].repeatCount, 1, 'an overlapping window is a genuine re-read')
+})
+
+test('v2 access: relative paths resolve against the session cwd', () => {
+  assert.equal(rootOf('fukeman-common/src/A.java', ROOTS, '/w/fukeman-manage'), '/w/fukeman-manage')
+  assert.equal(rootOf('/w/fukeman-api/src/B.java', ROOTS, '/w/fukeman-manage'), '/w/fukeman-api')
+  assert.equal(rootOf('/somewhere/else/C.java', ROOTS, '/w/fukeman-manage'), 'other')
+})
+
+test('v2 access: device files and bare separators are not paths', () => {
+  assert.equal(looksLikeRootPath('/dev/null'), false)
+  assert.equal(looksLikeRootPath('//'), false)
+  assert.equal(looksLikeRootPath('/w/fukeman-api'), true)
+  assert.equal(looksLikeRootPath('--include=*.java'), false)
+})
+
+// ---------- v2: anomaly detection --------------------------------------------
+const V2 = {
+  ...CFG, genSoftMinutes: 10, genHardMinutes: 20, reversalSoft: 2, reversalHard: 3,
+  wallCapMinutes: 30,
+  reasoningSoftChars: 12000, reasoningHardChars: 20000, reasoningHardStreak: 2,
+  silentStepsHard: 8, touchSoft: 5, touchHard: 8, fullReadLimit: 2,
+  rootSwitchLimit: 30, rootEscapeLimit: 2, pendingJobWarn: 2, selfQuestionLimit: 3,
+}
+
+test('v2 limits: a short turn never fires reasoning limits', () => {
+  const early = { step: 2, lastReasoningChars: 25000, reasoningPeakChars: 25000, reasoningHardStreakCount: 2 }
+  assert.equal(detectAnomalies(early, V2).filter((a) => a.kind.startsWith('reasoning')).length, 0)
+  const later = { step: 9, lastReasoningChars: 25000, reasoningPeakChars: 25000, reasoningHardStreakCount: 2 }
+  assert.ok(detectAnomalies(later, V2).some((a) => a.kind === 'reasoning-streak' && a.level === 3))
+})
+
+test('v2 limits: ambiguity needs repeated echoing, not one hedge word', () => {
+  assert.equal(detectAnomalies({ step: 9, requestEchoSteps: 1, visibleTextChars: 0 }, V2)
+    .filter((a) => a.kind === 'ambiguity').length, 0)
+  assert.ok(detectAnomalies({ step: 9, requestEchoSteps: 2, visibleTextChars: 0 }, V2)
+    .some((a) => a.kind === 'ambiguity' && a.level === 2))
+  assert.ok(detectAnomalies({ step: 9, requestEchoSteps: 3, visibleTextChars: 0 }, V2)
+    .some((a) => a.kind === 'ambiguity' && a.level === 3))
+})
+
+test('v2 limits: nudge escalates once per kind, never repeats verbatim', () => {
+  const l1 = detectAnomalies({ step: 9, genMs: 10.5 * 60000 }, V2)
+  const first = freshAnomalies(l1, [])
+  assert.ok(first.some((a) => a.kind === 'gen-time'))
+  const sent = first.map((a) => ({ kind: a.kind, level: a.level }))
+  assert.equal(freshAnomalies(l1, sent).length, 0, 'same level must not be re-sent')
+  const l2 = detectAnomalies({ step: 9, genMs: 20.5 * 60000 }, V2)
+  assert.ok(freshAnomalies(l2, sent).some((a) => a.kind === 'gen-time' && a.level === 2))
+})
+
+test('v3 limits: a reversal loop escalates and a single correction does not', () => {
+  // One correction is normal engineering, not drift.
+  const once = { step: 9, reversalStreak: 0, reversalPeakStreak: 1, reversalSteps: 1 }
+  assert.equal(detectAnomalies(once, V2).filter((a) => a.kind === 'reversal-loop').length, 0)
+  const twice = { step: 9, reversalStreak: 2, reversalPeakStreak: 2, reversalSteps: 2 }
+  assert.ok(detectAnomalies(twice, V2).some((a) => a.kind === 'reversal-loop' && a.level === 2))
+  const loop = { step: 20, reversalStreak: 6, reversalPeakStreak: 12, reversalSteps: 16 }
+  assert.ok(detectAnomalies(loop, V2).some((a) => a.kind === 'reversal-loop' && a.level === 3))
+  // A two-step turn is still warming up.
+  assert.equal(detectAnomalies({ step: 2, reversalPeakStreak: 5 }, V2)
+    .filter((a) => a.kind === 'reversal-loop').length, 0)
+})
+
+test('v3 limits: generation minutes replace wall clock', () => {
+  // Wall time alone must never fire the time budget: 20 min of wall clock with
+  // 2 min of generation is a turn waiting on slow tools, not a runaway turn.
+  const waiting = { step: 9, genMs: 2 * 60000, turnWallMs: 20 * 60000 }
+  assert.equal(detectAnomalies(waiting, V2).filter((a) => a.kind === 'gen-time').length, 0)
+  const working = { step: 9, genMs: 21 * 60000, turnWallMs: 22 * 60000 }
+  assert.ok(detectAnomalies(working, V2).some((a) => a.kind === 'gen-time' && a.level === 2))
+})
+
+test('v2 limits: escape gate only allows converging tools', () => {
+  assert.ok(CONVERGE_ALLOW.includes('ask_user_question'))
+  assert.ok(CONVERGE_ALLOW.includes('write'))
+  assert.ok(!CONVERGE_ALLOW.includes('bash'))
+  assert.ok(!CONVERGE_ALLOW.includes('read'))
+  assert.equal(maxLevel([{ level: 1 }, { level: 3 }]), 3)
+})
+
+// ---------- v2: ambiguity signal ---------------------------------------------
+test('v2 monitor: echoing the user sentence is detected from a shingle', () => {
+  const request = '这个订单支付成功，但是还是弹窗支付超时提醒。看下这部分'
+  const fragments = requestShingles(request)
+  assert.ok(fragments.length > 0)
+  assert.ok(echoesRequest('用户说的是「这个订单支付成功，但是还是弹窗支付超时提醒」，所以要么是 A 要么是 B', fragments))
+  assert.ok(!echoesRequest('I will read the order service implementation now.', fragments))
+  assert.ok(hedgeScore('either A or maybe B, 或者 C 还是 D') >= 2)
+  const quoted = extractSelfQuestions('到底「弹窗」是站内消息还是前端倒计时？ maybe both')
+  assert.ok(quoted.length > 0, 'a quoted, hedged phrase is the self-question shape we measure')
+})
+
+// ---------- v2: credential redaction shapes ----------------------------------
+test('v3 redaction: -p only counts as a password flag for real clients or attached values', () => {
+  const guard = credentialGuard({ blockInlineCredentials: true })
+  const blocked = (cmd) => !!guard({ name: 'bash', arguments: { command: cmd } })
+  // Ordinary uses of -p must never be denied - that is worse than missing a secret.
+  for (const safe of ['mkdir -p dsess', 'cp -p a b', 'docker run -p 8080:80 x', 'tar -cpvf a.tgz dir', 'grep -p x y']) {
+    assert.equal(blocked(safe), false, 'must not block: ' + safe)
+  }
+  // Real password forms must still be denied.
+  for (const secret of ['mysql -pSecret123', 'sshpass -p abc123 scp a b', 'mysql -p Secret123', '--password=abc123 x']) {
+    assert.equal(blocked(secret), true, 'must block: ' + secret)
+  }
+})
+
+test('v2 redaction: connection strings, yaml and dotted keys are scrubbed', () => {
+  const jdbc = redactText('jdbc:mysql://jumpserver.ifukeman.cn:5525/ifukeman3?useSSL=false&password=kNFo631X6D1945')
+  assert.ok(!jdbc.includes('kNFo631X6D1945'), 'URI query secret must be scrubbed')
+  const yaml = redactText('    password: kNFo631X6D1945')
+  assert.ok(!yaml.includes('kNFo631X6D1945'), 'lowercase yaml secret must be scrubbed')
+  const dotted = redactText('spring.datasource.password=kNFo631X6D1945')
+  assert.ok(!dotted.includes('kNFo631X6D1945'), 'dotted config key must be scrubbed')
+  assert.ok(redactText('password: ${DB_PASSWORD}').includes('${DB_PASSWORD}'), 'a variable reference is not a secret')
 })
