@@ -64,6 +64,9 @@ export const Config = configSchema({
   selfQuestionLimit: { type: 'number', default: 3 },
   enableClarifyGate: { type: 'boolean', default: true },
   convergeGateArmed: { type: 'boolean', default: true },
+  enableCrossTurnSticky: { type: 'boolean', default: true },
+  crossTurnStickySoft: { type: 'number', default: 2 },
+  crossTurnStickyHard: { type: 'number', default: 4 },
   // M4 - scope guard: OFF by default (text-keyword heuristics were too noisy).
   enableScopeGuard: { type: 'boolean', default: false },
   // M6 - delivery guard: task-scoped obligations from explicit requests only.
@@ -125,6 +128,9 @@ export async function apply(ctx, config) {
     selfQuestionLimit: positive(raw.selfQuestionLimit, 3),
     enableClarifyGate: raw.enableClarifyGate ?? true,
     convergeGateArmed: raw.convergeGateArmed ?? true,
+    enableCrossTurnSticky: raw.enableCrossTurnSticky ?? true,
+    crossTurnStickySoft: positive(raw.crossTurnStickySoft, 2),
+    crossTurnStickyHard: positive(raw.crossTurnStickyHard, 4),
     enableScopeGuard: raw.enableScopeGuard ?? false,
     enableDeliveryGuard: raw.enableDeliveryGuard ?? true,
     credentialGuardTools: raw.credentialGuardTools,

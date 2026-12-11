@@ -23,7 +23,7 @@
 | M4 | 范围守卫 | 基于**操作分类**（依赖变更、框架文件写入、交付命令）一次性提示；默认关闭 | 软 |
 | M5 | 凭据保护 | `ctx.tools.guard()` 单调拒绝含明文密码的命令；区分变量引用与字面量；结果 `[REDACTED]` 二次清洗 | **硬（唯一可否决）** |
 | M6 | 交付守卫 | 仅由**用户显式请求**创建任务级义务（提交/推送/部署/定时/构建），成功证据才销账 | 软 |
-| M7 | 漂移限额 | `lib/limits.js` 只从投影派生 L1/L2/L3 异常：生成分钟（每步累加、不计墙钟等待）、连续自我推翻（如"10 分钟这个值推翻了我…"）、单段推理字符数、连续无输出步数、单文件触碰次数、整文件重读、仓库逃逸、未回收后台任务、未决歧义。只注入新升级项，同一提醒绝不逐字重发 | 软 |
+| M7 | 漂移限额 | `lib/limits.js` 只从投影派生 L1/L2/L3 异常：生成分钟（每步累加、不计墙钟等待）、连续自我推翻（如"10 分钟这个值推翻了我…"）、单段推理字符数、连续无输出步数、单文件触碰次数、整文件重读、仓库逃逸、未回收后台任务、未决歧义、跨 turn 主题回退（连续触碰上一个问题且与当前问题无交集）。只注入新升级项，同一提醒绝不逐字重发 | 软 |
 | M7 | 收口闸门 | L3 时 `tools/pre-execute` 拒绝 `CONVERGE_ALLOW` 之外的工具（只放行 `ask_user_question`/`write`/`edit`/`todo_write`/`present`/`job_output`/`job_kill`/`job_list`），唯一出路是写出结论或提问；第 8 步之前绝不触发 | 硬 |
 
 **强度边界：** 只有 M5 凭据守卫与 M7 收口闸门能否决调用，其余全部 `return next()` 后再附加内容。
@@ -35,6 +35,7 @@
 - **歧义**：模型在推理里复述用户原句（12 字 shingle）、出现替代词（either/maybe/或者/还是）、当步没有写给用户任何文字，三条件同时满足才算一步。单看 or/maybe 会在第 13 步就误报。
 - **循环推翻**：只统计**可见文本**里连续步出现自我推翻词（推翻/不成立/更正/纠正/说错/看错/contradict/overturn/refut），沉默步不清零；全库 131 turn 校准后仅目标 turn 达 streak 8，其余 ≤1。推理里的推翻不计（会误伤 T4）。
 - **仓库边界**：配置 `workspaceRoots` 后，落在所有根之外的绝对路径读取才计逃逸；在两三个仓库之间来回读是正常调研（切换数不作异常判据）。
+- **跨 turn 主题回退**：从真用户消息（排除系统注入）的端点路径机械提取主题令牌，prev/current 跨 turn 保留；仅当当前主题非空、与上一个主题无端点交集、且持续触碰旧主题（stickyHits≥soft 且 stickyHits>当前完整端点命中）才报 L2（2 次）/ L3（4 次）；显式引用词（对齐/之前/对比 等）抑制误报。
 
 ### 关键正确性细节
 
@@ -83,6 +84,8 @@ plugin_manager install_bundle  <本仓库的绝对路径>
 | `rootSwitchLimit` / `rootEscapeLimit` | `30` / `3` | 仓库切换提示阈值 / 逃逸出所有根的次数阈值 |
 | `pendingJobWarn` | `2` | 未回收后台任务容忍步数 |
 | `reversalSoft` / `reversalHard` | `2` / `3` | 连续自我推翻步数 L2 / L3 阈值 |
+| `enableCrossTurnSticky` | `true` | M7 跨 turn 主题回退判据总开关 |
+| `crossTurnStickySoft` / `crossTurnStickyHard` | `2` / `4` | 旧主题触碰次数 L2 / L3 阈值 |
 | `selfQuestionLimit` | `3` | 复述用户原句的步数阈值（L2 在 N-1，L3 在 N） |
 | `enableClarifyGate` | `true` | 歧义闸门总开关 |
 | `convergeGateArmed` | `true` | L3 收口硬闸总开关 |
@@ -99,10 +102,10 @@ npm test            # 等价于 node --test test/basic.test.mjs
 node --test test/basic.test.mjs
 ```
 
-34 项。覆盖：M5 字面量拦截 / 变量引用不误报 / 拒绝不回显 / `-p` 端口与密钥区分（mkdir/cp/docker/tar/grep 不拦、mysql/sshpass 拦）/ JDBC 查询串·yaml·点分键脱敏；
+38 项。覆盖：M5 字面量拦截 / 变量引用不误报 / 拒绝不回显 / `-p` 端口与密钥区分（mkdir/cp/docker/tar/grep 不拦、mysql/sshpass 拦）/ JDBC 查询串·yaml·点分键脱敏；
 M6 显式请求建义务 / 否定·讨论·假设不建义务 / 证据销账 / 任务隔离；M1 PROPOSED→CONFIRMED 与 SUPERSEDED 反转；
 M2 仅写入成功算完成、拒绝与失败区分；M3 总预算与错误行保留；M4 操作级信号且默认关闭；M0 事件折叠与状态校验；
-M7 短 turn 不触发推理限额 / 歧义需重复复述 / 提醒只升级不重发 / 闸门白名单 / 单次更正不报·连续更正 L2·峰值 L3 / 墙钟长但生成短不报·生成超阈报 L2；access 层 grep flag 非文件 /
+M7 短 turn 不触发推理限额 / 歧义需重复复述 / 提醒只升级不重发 / 闸门白名单 / 单次更正不报·连续更正 L2·峰值 L3 / 墙钟长但生成短不报·生成超阈报 L2 / cross-turn-sticky 端点提取·L2/L3 升级·重叠与关闭抑制；access 层 grep flag 非文件 /
 行区间不重叠不算重读 / 相对路径按 cwd 解析 / 设备文件非路径；Config 默认充填。
 
 ### 真实会话回放
@@ -113,7 +116,7 @@ node test/replay.mjs <session.jsonl> <root1,root2,...>
 
 把录制的 session 逐 turn 喂进插件自己的投影，打印每 turn 的 steps / genMin / reasoningPeak / visibleChars /
 reversalPeak / reversalSteps / worstFiles，以及检测器会在第几步、第几分钟报什么。这是调阈值唯一可信的依据，
-三场真实会话（18.9 分钟调研型、20.0 分钟误报排查型及其 10 分钟配置纠正 turn）都已用它校准过。
+三场真实会话（18.9 分钟调研型、20.0 分钟误报排查型及其 10 分钟配置纠正 turn）都已用它校准过；v4 另用一场「接口串问题」会话验证跨 turn 主题回退在 turn2 step27 触发 L3、其余 turn 无误报。
 
 ## 目录结构
 
@@ -125,7 +128,7 @@ reversalPeak / reversalSteps / worstFiles，以及检测器会在第几步、第
 │   ├── taskmodel.js      # 任务/义务/决策/操作分类的纯数据模型
 │   ├── redaction.js      # M5：凭据分类、ToolGuard、结果脱敏（-p 精分）
 │   ├── trimming.js       # M3：整结果总预算裁剪
-│   ├── limits.js         # M7：L1/L2/L3 漂移判据（gen 时间/循环推翻/推理/触碰/歧义）
+│   ├── limits.js         # M7：L1/L2/L3 漂移判据（gen 时间/循环推翻/推理/触碰/歧义/跨 turn 主题回退）
 │   ├── access.js         # M7：文件触碰/行区间/仓库根判据
 │   └── schema.js         # 内联的 StandardSchemaV1 / Zod-like 校验器
 ├── test/basic.test.mjs   # 纯 Node 单元测试
@@ -138,7 +141,7 @@ reversalPeak / reversalSteps / worstFiles，以及检测器会在第几步、第
 
 ## 验证过的行为
 
-单元测试（18/18 通过）覆盖上述所有正负例；此前在本机 DSH（重启后）实测：
+单元测试（38/38 通过）覆盖上述所有正负例；此前在本机 DSH（重启后）实测：
 
 - `DB_PASSWORD=fakesecret123 echo ...` → M5 硬拒绝，错误信息中不含明文密码
 - 超长工具输出 → M3 按总预算裁剪并标注省略字数，错误行保留

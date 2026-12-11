@@ -34,7 +34,9 @@ inline credential exposure.
   consecutive self-reversals in visible text (e.g. "the 10-minute value
   overturns my earlier conclusion"), reasoning block size, consecutive
   silent steps, per-file touch count, full re-reads, repository escapes,
-  uncollected background jobs, and unresolved ambiguity. Only NEW
+  uncollected background jobs, unresolved ambiguity, and cross-turn topic
+  regression (repeated touches of the previous question's endpoint tokens
+  while the current question's endpoints go untouched). Only NEW
   escalations are injected; the same reminder is never re-sent verbatim.
 - **Converge gate.** At level 3 the pre-execute hook refuses tools outside
   `CONVERGE_ALLOW` (`ask_user_question`, `write`, `edit`, `todo_write`,
@@ -49,8 +51,9 @@ inline credential exposure.
 - Measurement is mechanical, never semantic: file identity comes from paths
   and line ranges, ambiguity from re-quoted request shingles plus hedge words
   with no visible output, reversal loops from repeated self-correction words
-  in visible text, and time from per-step generation time (wall idle is not
-  model work).
+  in visible text, cross-turn topic regression from mechanically extracted
+  endpoint tokens (explicit reference words suppress false positives), and
+  time from per-step generation time (wall idle is not model work).
 - No generic compaction hook exists in this DSH version; recovery is a compact
   re-injected snapshot, not a compaction interceptor.
 - No hand-rolled SQLite: per-session state lives in a projection derived from
@@ -62,7 +65,7 @@ inline credential exposure.
 
 All tunables live in the plugin Config: output cap (`outputCapChars` 8000),
 generation-time limits (`genSoftMinutes` / `genHardMinutes` 10/20),
-reversal-loop limits (`reversalSoft` / `reversalHard` 2/3), reasoning
+reversal-loop limits (`reversalSoft` / `reversalHard` 2/3), cross-turn sticky toggle (`enableCrossTurnSticky` true, `crossTurnStickySoft` / `crossTurnStickyHard` 2/4), reasoning
 limits (`reasoningSoftChars` / `reasoningHardChars` 12000/20000),
 `reasoningHardStreak`, `silentStepsHard`, `touchSoft` / `touchHard` /
 `fullReadLimit`, `workspaceRoots` / `rootSwitchLimit` /

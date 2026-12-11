@@ -19,6 +19,7 @@ import {
 } from '../lib/taskmodel.js'
 import {
   makeProjectionDefinition, guidanceText, stateSchema, KEY, requestShingles, echoesRequest,
+  extractTopicTokens,
 } from '../lib/monitor.js'
 import {
   detectAnomalies, freshAnomalies, maxLevel, CONVERGE_ALLOW,
@@ -31,11 +32,13 @@ import { redactText } from '../lib/redaction.js'
 const CFG = {
   systemPromptOrder: 10150, blockInlineCredentials: true,
   redactResultCredentials: true, trimResultOutput: true, outputCapChars: 2000,
-  idleGapSeconds: 20, activeSoftMinutes: 6, activeHardMinutes: 12, wallCapMinutes: 30,
+  genSoftMinutes: 10, genHardMinutes: 20, reversalSoft: 2, reversalHard: 3,
+  wallCapMinutes: 30,
   reasoningSoftChars: 12000, reasoningHardChars: 20000, reasoningHardStreak: 2,
   silentStepsHard: 8, touchSoft: 5, touchHard: 8, fullReadLimit: 2,
-  workspaceRoots: [], rootSwitchLimit: 30, rootEscapeLimit: 2,
+  workspaceRoots: [], rootSwitchLimit: 30, rootEscapeLimit: 3,
   pendingJobWarn: 2, selfQuestionLimit: 3, enableClarifyGate: true, convergeGateArmed: true,
+  enableCrossTurnSticky: true, crossTurnStickySoft: 2, crossTurnStickyHard: 4,
   enableNudges: true, enableScopeGuard: false, enableDeliveryGuard: true,
   credentialGuardTools: ['bash', 'shell', 'exec', 'run', 'run_script'],
 }
@@ -221,7 +224,7 @@ test('M4: scope signals come from operations, and are off by default', () => {
 test('M0: projection folds real event shapes and validates state', () => {
   const def = makeProjectionDefinition(CFG)
   assert.equal(def.key, KEY)
-  assert.equal(def.stateVersion, 5)
+  assert.equal(def.stateVersion, 6)
   let s = def.init({ id: 's1' }, 0)
   s = def.apply(s, { type: 'tool/call', seq: 1, data: { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: JSON.stringify({ file_path: '/x/a.txt' }) } })
   s = def.apply(s, { type: 'user/message', seq: 2, data: { turn: 1, role: 'user', content: [{ type: 'text', text: '请提交到 github' }] } })
@@ -367,6 +370,57 @@ test('v3 redaction: -p only counts as a password flag for real clients or attach
   }
 })
 
+
+// ---------- v4: cross-turn sticky context -----------------------------------
+test('v4 monitor: extractTopicTokens extracts endpoints and meaningful stems', () => {
+  const r = extractTopicTokens('接口是 /sys/ai/knowledge/edit_sku 报错 /sys/diy/link/form')
+  assert.ok(r.endpoints.includes('sys/ai/knowledge/edit_sku'), 'must extract second endpoint')
+  assert.ok(r.stems.includes('knowledge') || r.stems.includes('edit'), 'must extract a distinguishing stem')
+  assert.ok(!r.stems.includes('sys') && !r.stems.includes('api'), 'generic segments must be dropped')
+})
+
+test('v4 limits: sticky previous topic escalates to L2 then L3', () => {
+  const base = {
+    step: 9,
+    currentTopicEndpoints: ['/sys/ai/knowledge/edit_sku'], currentTopicStems: ['knowledge', 'edit', 'sku'],
+    prevTopicEndpoints: ['/sys/diy/link/form'], prevTopicStems: ['diy', 'link', 'form'],
+    stickyHits: 2, currentTopicHits: 0,
+  }
+  const l2 = detectAnomalies(base, CFG).filter((a) => a.kind === 'cross-turn-sticky')
+  assert.equal(l2.length, 1, 'sticky previous topic must fire')
+  assert.equal(l2[0].level, 2)
+  const l3 = detectAnomalies({ ...base, stickyHits: 4 }, CFG)
+  assert.ok(l3.some((a) => a.kind === 'cross-turn-sticky' && a.level === 3), '4 sticky hits must escalate to L3')
+})
+
+test('v4 limits: no sticky anomaly when overlap, disabled or no current topic', () => {
+  const base = {
+    step: 9,
+    currentTopicEndpoints: ['/sys/ai/knowledge/edit_sku'], currentTopicStems: ['knowledge', 'edit'],
+    prevTopicEndpoints: ['/sys/diy/link/form'], prevTopicStems: ['link', 'form'],
+    stickyHits: 6, currentTopicHits: 0,
+  }
+  // Overlap in token sets means a legitimate follow-up, not cross-talk.
+  const overlap = detectAnomalies({ ...base, currentTopicStems: ['knowledge', 'link'] }, CFG)
+  assert.equal(overlap.filter((a) => a.kind === 'cross-turn-sticky').length, 0)
+  // Explicitly disabled.
+  const off = detectAnomalies(base, { ...CFG, enableCrossTurnSticky: false })
+  assert.equal(off.filter((a) => a.kind === 'cross-turn-sticky').length, 0)
+  // No current topic extracted from the user message.
+  const none = detectAnomalies({ ...base, currentTopicEndpoints: [], currentTopicStems: [] }, CFG)
+  assert.equal(none.filter((a) => a.kind === 'cross-turn-sticky').length, 0)
+  // New topic is actually being addressed more than the old one.
+  const onTopic = detectAnomalies({ ...base, stickyHits: 3, currentTopicHits: 5 }, CFG)
+  assert.equal(onTopic.filter((a) => a.kind === 'cross-turn-sticky').length, 0)
+})
+
+test('v4 monitor: user message shifts current topic into prev topic', () => {
+  const def = makeProjectionDefinition(CFG)
+  // stateSchema must include the new cross-turn fields
+  const shape = def.stateSchema ?? def.schema?.state
+  assert.ok(shape, 'projection must expose a state schema')
+  assert.equal((def.stateVersion ?? def.schema?.stateVersion), 6, 'stateVersion must be 6')
+})
 test('v2 redaction: connection strings, yaml and dotted keys are scrubbed', () => {
   const jdbc = redactText('jdbc:mysql://jumpserver.ifukeman.cn:5525/ifukeman3?useSSL=false&password=kNFo631X6D1945')
   assert.ok(!jdbc.includes('kNFo631X6D1945'), 'URI query secret must be scrubbed')

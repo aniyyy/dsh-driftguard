@@ -1,6 +1,6 @@
 {
   "name": "dsh-driftguard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Targeted optimizer for long agent runs: evidence collection, decision/task discipline, context trimming, scope and credential guards. Runtime dependency-free (validators are inlined).",

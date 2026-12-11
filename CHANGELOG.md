@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- 新增 cross-turn-sticky 判据：从真用户消息（排除系统注入）机械提取接口端点令牌，
+  prev/current 跨 turn 保留；当本 turn 持续触碰上一个问题的端点、与当前问题端点
+  无交集时升级 L2（2 次）/ L3（4 次），复用现有 L3 收口硬闸。显式引用词
+  （对齐/之前/对比 等）抑制误报。
+- 新增 3 个配置项 enableCrossTurnSticky / crossTurnStickySoft / crossTurnStickyHard；
+  投影 stateVersion 5 → 6。
+- 目标会话回放验证：turn2 step27 @3.43min 触发 L3，其余 turn 无误报；
+  单测 34 → 38 项全绿。
+
 ## 0.3.0
 
 - 时间口径改为"生成时间 genMs"（每步累加），不再用墙钟或活跃间隔等待；

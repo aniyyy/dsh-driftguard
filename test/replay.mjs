@@ -10,8 +10,9 @@ const cfg = {
   idleGapSeconds: 20, reasoningSoftChars: 12000, reasoningHardChars: 20000,
   genSoftMinutes: 10, genHardMinutes: 20, reversalSoft: 2, reversalHard: 3, wallCapMinutes: 30,
   reasoningHardStreak: 2, silentStepsHard: 8, touchSoft: 5, touchHard: 8,
-  fullReadLimit: 2, workspaceRoots: roots, rootSwitchLimit: 30, rootEscapeLimit: 2,
+  fullReadLimit: 2, workspaceRoots: roots, rootSwitchLimit: 30, rootEscapeLimit: 3,
   pendingJobWarn: 2, selfQuestionLimit: 3,
+  enableCrossTurnSticky: true, crossTurnStickySoft: 2, crossTurnStickyHard: 4,
 }
 const events = []
 for (const line of readFileSync(file, 'utf8').split('\n')) {
@@ -49,6 +50,11 @@ const snapshot = () => ({
   worstFiles: (state.fileTouches || []).slice().sort((a, b) => b.count - a.count).slice(0, 5)
     .map((f) => ({ path: f.path, count: f.count, full: f.fullReads, repeat: f.repeatCount })),
   pendingJobs: (state.pendingJobs || []).length,
+  stickyHits: state.stickyHits,
+  currentTopicHits: state.currentTopicHits,
+  crossTurnSuppressed: state.crossTurnSuppressed,
+  prevTopicEndpoints: state.prevTopicEndpoints,
+  currentTopicEndpoints: state.currentTopicEndpoints,
   fired: fired,
 })
 
