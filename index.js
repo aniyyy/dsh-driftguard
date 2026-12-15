@@ -67,6 +67,12 @@ export const Config = configSchema({
   enableCrossTurnSticky: { type: 'boolean', default: true },
   crossTurnStickySoft: { type: 'number', default: 2 },
   crossTurnStickyHard: { type: 'number', default: 4 },
+  // Semantic "串问题" guard: reasoning that re-quotes an earlier turn's
+  // question instead of the current one (missed by all length/silence rules).
+  enablePriorQuestionEcho: { type: 'boolean', default: true },
+  priorQuestionEchoSoft: { type: 'number', default: 2 },
+  priorQuestionEchoHard: { type: 'number', default: 4 },
+  priorQuestionEchoStepsSoft: { type: 'number', default: 2 },
   // M4 - scope guard: OFF by default (text-keyword heuristics were too noisy).
   enableScopeGuard: { type: 'boolean', default: false },
   // M6 - delivery guard: task-scoped obligations from explicit requests only.

@@ -19,7 +19,7 @@ import {
 } from '../lib/taskmodel.js'
 import {
   makeProjectionDefinition, guidanceText, stateSchema, KEY, requestShingles, echoesRequest,
-  extractTopicTokens,
+  extractTopicTokens, questionShingles,
 } from '../lib/monitor.js'
 import {
   detectAnomalies, freshAnomalies, maxLevel, CONVERGE_ALLOW,
@@ -39,9 +39,64 @@ const CFG = {
   workspaceRoots: [], rootSwitchLimit: 30, rootEscapeLimit: 3,
   pendingJobWarn: 2, selfQuestionLimit: 3, enableClarifyGate: true, convergeGateArmed: true,
   enableCrossTurnSticky: true, crossTurnStickySoft: 2, crossTurnStickyHard: 4,
+  enablePriorQuestionEcho: true, priorQuestionEchoSoft: 2,
+  priorQuestionEchoHard: 4, priorQuestionEchoStepsSoft: 2,
   enableNudges: true, enableScopeGuard: false, enableDeliveryGuard: true,
   credentialGuardTools: ['bash', 'shell', 'exec', 'run', 'run_script'],
 }
+
+// ---------- prior-question echo (semantic 串问题) -----------------------------
+test('questionShingles reaches the question after a large JSON payload', () => {
+  const json = JSON.stringify({ order_id: 187761, spread_list: [{ a: 1, b: 2 }, { a: 3, b: 4 }] })
+  const sh = questionShingles(json + '\n这个订单应该分账吗，分账列表应该显示吗')
+  assert.ok(sh.length >= 3, 'tail question must produce several shingles')
+  assert.ok(sh.some((s) => '这个订单应该分账吗'.includes(s) || s.includes('应该分账吗')))
+  // requestShingles (start-anchored, 40 cap) cannot see the question at all.
+  assert.equal(echoesRequest('这个订单应该分账吗', requestShingles(json + '\n这个订单应该分账吗')), false)
+})
+
+test('prior-question-echo fires only when reasoning echoes an OLD question more than the current one', () => {
+  const oldQ = questionShingles('这个订单应该分账吗，分账列表应该显示吗')
+  const curQ = questionShingles('供应商服务 mer/info接口返回信息和php不一致，处理一下')
+  const base = {
+    step: 26, genMs: 0, visibleTextChars: 0, toolCalls: 10,
+    questionLedger: [{ turn: 1, shingles: oldQ }],
+    currentQuestionShingles: curQ,
+  }
+  // Old question re-quoted heavily -> level 3, distinct kind.
+  const st = { ...base, priorEchoMax: 4, priorEchoSteps: 2, currentEchoSteps: 0 }
+  const a = detectAnomalies(st, CFG).find((x) => x.kind === 'prior-question-echo')
+  assert.ok(a, 'must flag resurrected old question')
+  assert.equal(a.level, 3)
+  // Model also engaging the current question -> suppressed (no false positive).
+  const st2 = { ...base, priorEchoMax: 4, priorEchoSteps: 2, currentEchoSteps: 2 }
+  assert.ok(!detectAnomalies(st2, CFG).some((x) => x.kind === 'prior-question-echo'))
+  // Disable switch honoured.
+  assert.ok(!detectAnomalies(st, { ...CFG, enablePriorQuestionEcho: false })
+    .some((x) => x.kind === 'prior-question-echo'))
+})
+
+test('projection accumulates prior-question echo from reasoning events', () => {
+  const def = makeProjectionDefinition(CFG)
+  let state = def.init({ id: 'pq' }, 0)
+  const ev = (type, data, time = 0) => ({ type, data, time, seq: time })
+  const oldText = JSON.stringify({ order_id: 1 }) + '\n这个订单应该分账吗，分账列表应该显示吗'
+  state = def.apply(state, ev('turn/start', { turn: 1 }))
+  state = def.apply(state, ev('user/message', { role: 'user', source: { kind: 'user' }, content: oldText }))
+  assert.ok(state.currentQuestionShingles.length >= 3)
+  state = def.apply(state, ev('turn/start', { turn: 2 }))
+  state = def.apply(state, ev('user/message', { role: 'user', source: { kind: 'user' }, content: '供应商 mer/info接口返回和php不一致' }))
+  assert.equal(state.questionLedger.length >= 1, true)
+  const quoted = 'Need to understand — the current question is: "这个订单应该分账吗，分账列表应该显示吗"'
+  for (let i = 0; i < 3; i++) {
+    state = def.apply(state, ev('assistant/message', { message: { content: [{ type: 'reasoning', text: quoted }] } }, i + 1))
+  }
+  assert.ok(state.priorEchoMax >= 2, 'prior echo must be detected in reasoning')
+  assert.ok(state.priorEchoSteps >= 1)
+  const found = detectAnomalies({ ...state, step: 26, genMs: 0 }, CFG)
+    .find((x) => x.kind === 'prior-question-echo')
+  assert.ok(found, 'replay state must raise prior-question-echo')
+})
 
 // ---------- M5: credential classification ------------------------------------
 test('M5: literal secret is a blocking finding', () => {

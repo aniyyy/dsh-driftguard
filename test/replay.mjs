@@ -13,6 +13,8 @@ const cfg = {
   fullReadLimit: 2, workspaceRoots: roots, rootSwitchLimit: 30, rootEscapeLimit: 3,
   pendingJobWarn: 2, selfQuestionLimit: 3,
   enableCrossTurnSticky: true, crossTurnStickySoft: 2, crossTurnStickyHard: 4,
+  enablePriorQuestionEcho: true, priorQuestionEchoSoft: 2,
+  priorQuestionEchoHard: 4, priorQuestionEchoStepsSoft: 2,
 }
 const events = []
 for (const line of readFileSync(file, 'utf8').split('\n')) {
@@ -53,6 +55,10 @@ const snapshot = () => ({
   stickyHits: state.stickyHits,
   currentTopicHits: state.currentTopicHits,
   crossTurnSuppressed: state.crossTurnSuppressed,
+  priorEchoMax: state.priorEchoMax,
+  priorEchoSteps: state.priorEchoSteps,
+  currentEchoSteps: state.currentEchoSteps,
+  questionLedger: (state.questionLedger || []).length,
   prevTopicEndpoints: state.prevTopicEndpoints,
   currentTopicEndpoints: state.currentTopicEndpoints,
   fired: fired,
